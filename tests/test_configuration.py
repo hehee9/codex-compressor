@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from codex_compressor.configuration import (
@@ -44,7 +45,7 @@ class ConfigurationTests(unittest.TestCase):
         original = "model_context_window = 400000\nmodel_auto_compact_token_limit = 244800\n"
         edit = prepare_token_budget(original)
         self.assertEqual(inspect_token_budget(edit.text)["auto_compact_fallback_prompt"], DEFAULT_FALLBACK_PROMPT)
-        self.assertIn("Keep the visible checkpoint below 9,000 UTF-8 bytes.", DEFAULT_FALLBACK_PROMPT)
+        self.assertIn("Keep the visible checkpoint below 49,000 UTF-8 bytes.", DEFAULT_FALLBACK_PROMPT)
         self.assertTrue(
             DEFAULT_FALLBACK_PROMPT.endswith(
                 "After the summary is visible, call `new_context`. Do not use another tool first.\n"
@@ -81,6 +82,23 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(inspect_token_budget(restored.text)["auto_compact_fallback_prompt"], "old")
         self.assertIn("# keep this comment\n", restored.text)
+
+    def test_replacing_single_line_prompt_does_not_retain_hash_headings(self) -> None:
+        old_prompt = DEFAULT_FALLBACK_PROMPT.replace("49,000", "9,000")
+        original = (
+            "[features.token_budget]\n"
+            "enabled = true\n"
+            f"auto_compact_fallback_prompt = {json.dumps(old_prompt)}\n"
+            "auto_compact_fallback_buffer_tokens = 16384\n"
+        )
+
+        edit = prepare_token_budget(original, replace=True)
+
+        self.assertEqual(
+            inspect_token_budget(edit.text)["auto_compact_fallback_prompt"],
+            DEFAULT_FALLBACK_PROMPT,
+        )
+        self.assertEqual(edit.text.count("## Current objective and active constraints"), 1)
 
 
 if __name__ == "__main__":

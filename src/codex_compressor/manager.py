@@ -32,7 +32,7 @@ from .configuration import (
 )
 
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 HOOK_EVENTS = ("PreToolUse", "PreCompact", "PostCompact", "SessionStart")
 CONTINUITY_RELATIVE = Path("codex_compressor") / "continuity.py"
 

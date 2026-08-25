@@ -21,7 +21,7 @@ LEGACY_SCRIPT_SHA256 = (
 DEFAULT_FALLBACK_PROMPT = (
     "[LONG_TASK_CONTINUITY_SUMMARY_REQUEST_V1]\n"
     "The current context window has reached its rollover point. Before doing any more task work, write one visible assistant message in English that preserves the operational continuation state, then call `new_context`. Do not start another model, fork a thread, or copy the transcript into another request. The format below is recommended, not mandatory. Include enough detail to continue reliably, but omit exact commands and raw tool output by default.\n"
-    "Keep the visible checkpoint below 9,000 UTF-8 bytes.\n"
+    "Keep the visible checkpoint below 49,000 UTF-8 bytes.\n"
     "\n"
     "<summary>\n"
     "## Current objective and active constraints\n"
@@ -193,6 +193,26 @@ def _triple_string_end(text: str, delimiter: str, start: int, end: int) -> int:
         offset = close + len(delimiter)
 
 
+def _single_line_string_end(text: str, start: int, end: int) -> int:
+    """한 줄 문자열에서 실제 닫는 따옴표의 위치를 반환합니다."""
+
+    delimiter = text[start]
+    offset = start + 1
+    while offset < end:
+        if text[offset] == delimiter:
+            if delimiter == "'":
+                return offset
+            backslashes = 0
+            cursor = offset - 1
+            while cursor > start and text[cursor] == "\\":
+                backslashes += 1
+                cursor -= 1
+            if backslashes % 2 == 0:
+                return offset
+        offset += 1
+    return -1
+
+
 def _replace_field(text: str, key: str, value: Any) -> str:
     """관리 테이블의 값을 서식 손실 없이 교체합니다."""
 
@@ -237,8 +257,14 @@ def _replace_field(text: str, key: str, value: Any) -> str:
             line_end = end
         line_break = "\r" if line_end > value_start and text[line_end - 1] == "\r" else ""
         content_end = line_end - len(line_break)
-        suffix_match = re.search(r"([ \t]*(?:#.*)?)$", text[value_start:content_end])
-        suffix = suffix_match.group(1) if suffix_match else ""
+        if text[value_start:value_start + 1] in {'"', "'"}:
+            close = _single_line_string_end(text, value_start, content_end)
+            if close < 0:
+                raise ConfigurationError("한 줄 프롬프트의 끝을 찾을 수 없습니다")
+            suffix = text[close + 1:content_end]
+        else:
+            suffix_match = re.search(r"([ \t]*(?:#.*)?)$", text[value_start:content_end])
+            suffix = suffix_match.group(1) if suffix_match else ""
         replacement = (
             text[absolute_start:value_start]
             + _render_toml_string(str(value))

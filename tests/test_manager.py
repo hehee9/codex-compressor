@@ -79,7 +79,8 @@ class ManagerTests(unittest.TestCase):
         self.manager.install("standalone")
         first_state = json.loads(self.manager.state_path.read_text(encoding="utf-8"))
         old_prompt = DEFAULT_FALLBACK_PROMPT.replace(
-            "Keep the visible checkpoint below 9,000 UTF-8 bytes.\n", ""
+            "Keep the visible checkpoint below 49,000 UTF-8 bytes.\n",
+            "Keep the visible checkpoint below 9,000 UTF-8 bytes.\n",
         )
         config = self.home / "config.toml"
         config.write_text(
@@ -121,7 +122,8 @@ class ManagerTests(unittest.TestCase):
         self.manager.install("standalone")
         first_state = json.loads(self.manager.state_path.read_text(encoding="utf-8"))
         old_prompt = DEFAULT_FALLBACK_PROMPT.replace(
-            "Keep the visible checkpoint below 9,000 UTF-8 bytes.\n", ""
+            "Keep the visible checkpoint below 49,000 UTF-8 bytes.\n",
+            "Keep the visible checkpoint below 9,000 UTF-8 bytes.\n",
         )
         config = self.home / "config.toml"
         config.write_text(

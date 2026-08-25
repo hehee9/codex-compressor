@@ -408,7 +408,7 @@ class ContinuityTests(unittest.TestCase):
         rejected = accepted + "x"
         problem = continuity._summary_problem(rejected)
         self.assertIsNotNone(problem)
-        self.assertIn("10,001", problem or "")
+        self.assertIn("50,001", problem or "")
 
     def test_pre_tool_use_requires_turn_and_denies_discovery_failure(self) -> None:
         event = self._event("PreToolUse", None, tool_name="new_context", turn_id="")
