@@ -61,6 +61,15 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("py -3.11", hook["commandWindows"])
         self.assertIn(str(Path(sys.executable).resolve()), hook["command"])
         self.assertIn(str((self.manager.runtime_root / "codex_compressor" / "continuity.py").resolve()), hook["command"])
+        session_start_hook = current["hooks"]["SessionStart"][0]["hooks"][0]
+        self.assertEqual(session_start_hook["additionalContextLimit"], 0)
+        for event in ("PreToolUse", "PreCompact", "PostCompact"):
+            generated_hook = next(
+                entry
+                for entry in current["hooks"][event]
+                if self.manager._hook_is_compressor(entry)
+            )["hooks"][0]
+            self.assertNotIn("additionalContextLimit", generated_hook)
 
     def test_clean_install_reinstall_and_uninstall_preserves_ownership(self) -> None:
         first = self.manager.install("standalone")

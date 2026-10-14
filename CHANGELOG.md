@@ -1,5 +1,9 @@
 # CHANGE LOG
 
+## Unreleased
+### Fixed
+- `SessionStart` 체크포인트 주입 훅의 추가 컨텍스트 분할을 비활성화해 50,000바이트 한도까지 전달되도록 수정
+
 ## v1.0.3 - 2026.08.25
 ### Changed
 - 요약본 최대 길이 한도 증가

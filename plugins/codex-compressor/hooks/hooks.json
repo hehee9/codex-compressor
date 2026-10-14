@@ -50,6 +50,7 @@
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/hooks/launch.py\"",
             "commandWindows": "py -3 \"${PLUGIN_ROOT}\\hooks\\launch.py\"",
+            "additionalContextLimit": 0,
             "timeout": 10,
             "statusMessage": "롤오버 체크포인트 주입"
           }

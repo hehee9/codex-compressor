@@ -378,22 +378,18 @@ class Manager:
     def _new_hooks(self) -> dict[str, Any]:
         """전역 훅 설정에 추가할 네 개의 이벤트를 만듭니다."""
 
-        return {
-            "hooks": {
-                event: [
-                    {
-                        "matcher": matcher,
-                        "hooks": [self._hook_entry()],
-                    }
-                ]
-                for event, matcher in (
-                    ("PreToolUse", "^new_context$"),
-                    ("PreCompact", "^(auto|manual)$"),
-                    ("PostCompact", "^(auto|manual)$"),
-                    ("SessionStart", "^compact$"),
-                )
-            }
-        }
+        hooks: dict[str, Any] = {}
+        for event, matcher in (
+            ("PreToolUse", "^new_context$"),
+            ("PreCompact", "^(auto|manual)$"),
+            ("PostCompact", "^(auto|manual)$"),
+            ("SessionStart", "^compact$"),
+        ):
+            hook = self._hook_entry()
+            if event == "SessionStart":
+                hook["additionalContextLimit"] = 0
+            hooks[event] = [{"matcher": matcher, "hooks": [hook]}]
+        return {"hooks": hooks}
 
     @staticmethod
     def _hook_is_compressor(entry: Any) -> bool:
