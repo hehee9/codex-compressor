@@ -202,6 +202,54 @@ class ManagerTests(unittest.TestCase):
             DEFAULT_FALLBACK_PROMPT,
         )
 
+    def _customize_token_budget(self) -> tuple[Path, dict[str, object]]:
+        """설치 후 프롬프트와 버퍼를 사용자 값으로 바꾸고 그 값을 반환합니다."""
+
+        self.manager.install("standalone")
+        config = self.home / "config.toml"
+        custom = {
+            "enabled": True,
+            "auto_compact_fallback_prompt": "사용자 지정 프롬프트",
+            "auto_compact_fallback_buffer_tokens": 12_345,
+        }
+        config.write_text(
+            prepare_token_budget(
+                config.read_text(encoding="utf-8"), replace=True, desired=custom
+            ).text,
+            encoding="utf-8",
+        )
+        return config, custom
+
+    def test_keep_token_budget_preserves_custom_values(self) -> None:
+        config, custom = self._customize_token_budget()
+        with self.assertRaises(ManagerError):
+            self.manager.install("standalone")
+
+        runtime_file = next(self.manager.runtime_root.rglob("*.py"))
+        runtime_file.write_text("# stale", encoding="utf-8")
+        self.manager.install("standalone", keep_token_budget=True)
+
+        self.assertEqual(inspect_token_budget(config.read_text(encoding="utf-8")), custom)
+        state = self.manager._state()
+        self.assertEqual(state["token_budget"]["installed"], custom)
+        self.assertNotEqual(runtime_file.read_text(encoding="utf-8"), "# stale")
+
+        self.manager.install("standalone")
+        self.assertEqual(inspect_token_budget(config.read_text(encoding="utf-8")), custom)
+
+    def test_keep_and_replace_token_budget_are_exclusive(self) -> None:
+        with self.assertRaises(ManagerError):
+            self.manager.install(
+                "standalone", replace_token_budget=True, keep_token_budget=True
+            )
+        from codex_compressor.cli import _parser
+
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            _parser().parse_args(
+                ["install", "--mode", "standalone",
+                 "--replace-token-budget", "--keep-token-budget"]
+            )
+
     def test_uninstall_retains_star_marker_unless_purged(self) -> None:
         self.manager.install("standalone")
         marker = self.manager.runtime_root / ".star-prompted"

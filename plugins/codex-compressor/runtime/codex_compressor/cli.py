@@ -21,7 +21,9 @@ def _parser() -> argparse.ArgumentParser:
     install = commands.add_parser("install", help="설치하거나 모드를 전환합니다")
     install.add_argument("--mode", choices=("standalone", "plugin"), required=True)
     install.add_argument("--codex-home", type=str)
-    install.add_argument("--replace-token-budget", action="store_true")
+    token_budget = install.add_mutually_exclusive_group()
+    token_budget.add_argument("--replace-token-budget", action="store_true")
+    token_budget.add_argument("--keep-token-budget", action="store_true")
 
     status = commands.add_parser("status", help="설치 상태를 확인합니다")
     status.add_argument("--codex-home", type=str)
@@ -66,6 +68,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = manager.install(
                 args.mode,
                 replace_token_budget=args.replace_token_budget,
+                keep_token_budget=args.keep_token_budget,
             )
             _print_result(result, False)
             if result.get("ok") is True:

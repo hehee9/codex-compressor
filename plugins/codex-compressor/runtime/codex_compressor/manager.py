@@ -540,11 +540,21 @@ class Manager:
                 conflicts.append(str(path))
         return conflicts
 
-    def install(self, mode: str, *, replace_token_budget: bool = False) -> dict[str, Any]:
+    def install(
+        self,
+        mode: str,
+        *,
+        replace_token_budget: bool = False,
+        keep_token_budget: bool = False,
+    ) -> dict[str, Any]:
         """standalone 또는 plugin 모드로 안전하게 설치합니다."""
 
         if mode not in {"standalone", "plugin"}:
             raise ManagerError("mode는 standalone 또는 plugin이어야 합니다")
+        if replace_token_budget and keep_token_budget:
+            raise ManagerError(
+                "replace_token_budget과 keep_token_budget은 함께 사용할 수 없습니다"
+            )
         old_state = self._state()
         owned_hooks = self._new_hooks()["hooks"]
         owned_hook_state = {event: entries[0] for event, entries in owned_hooks.items()}
@@ -571,6 +581,11 @@ class Manager:
             previous_token.get("original")
             if isinstance(previous_token, dict)
             else None
+        )
+        previous_kept = (
+            bool(previous_token.get("kept"))
+            if isinstance(previous_token, dict)
+            else False
         )
         previous_legacy = (
             bool(previous_token.get("legacy_migrated"))
@@ -605,7 +620,11 @@ class Manager:
                     "auto_compact_fallback_buffer_tokens",
                 )
             ):
-                replace_token_budget = True
+                # 이전에 사용자 값을 유지하도록 설치했다면 계속 유지합니다.
+                if previous_kept:
+                    keep_token_budget = True
+                else:
+                    replace_token_budget = True
         else:
             legacy = self._legacy_installation(hooks_data)
             if legacy:
@@ -630,6 +649,23 @@ class Manager:
                     "auto_compact_fallback_buffer_tokens"
                 ] != 155200:
                     raise ManagerError("레거시 설치의 토큰 예산 값이 알려진 값과 다릅니다")
+
+        if keep_token_budget:
+            # 현재 설정에 있는 관리 필드 값을 그대로 목표로 삼아 덮어쓰지 않습니다.
+            try:
+                current = inspect_token_budget(config_text)
+            except ConfigurationError as exc:
+                raise ManagerError(str(exc)) from exc
+            desired = {
+                key: current[key]
+                for key in (
+                    "enabled",
+                    "auto_compact_fallback_prompt",
+                    "auto_compact_fallback_buffer_tokens",
+                )
+                if key in current
+            }
+            replace_token_budget = False
 
         try:
             token_edit = prepare_token_budget(
@@ -711,6 +747,7 @@ class Manager:
                     else token_edit.original
                 ),
                 "legacy_migrated": legacy,
+                "kept": keep_token_budget,
             },
             "hooks": (
                 owned_hook_state
