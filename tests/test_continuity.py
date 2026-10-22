@@ -214,6 +214,148 @@ class ContinuityTests(unittest.TestCase):
         event = self._event("PreCompact", path, trigger="auto")
         self.assertEqual(continuity._find_summary_candidate(event), "final")
 
+    def _record(self, record_type: str, payload: dict, turn_id: str | None = None) -> dict:
+        record = {"type": record_type, "payload": payload}
+        if turn_id:
+            record["payload"]["internal_chat_message_metadata_passthrough"] = {"turn_id": turn_id}
+        return record
+
+    def _tool_pair(self, turn_id: str = "turn-1") -> tuple[dict, dict]:
+        call = self._record(
+            "response_item", {"type": "function_call", "name": "exec", "call_id": "c1"}, turn_id
+        )
+        output = self._record(
+            "response_item",
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            turn_id,
+        )
+        return call, output
+
+    def _assistant(self, text: str, turn_id: str = "turn-1", phase: str = "commentary") -> dict:
+        return self._record(
+            "response_item",
+            {
+                "type": "message",
+                "role": "assistant",
+                "phase": phase,
+                "content": [{"type": "output_text", "text": text}],
+            },
+            turn_id,
+        )
+
+    def _candidate(self, *records: dict) -> str | None:
+        event = self._event("PreToolUse", self._transcript(*records), tool_name="new_context")
+        return continuity._find_summary_candidate_once(event)
+
+    def test_summary_before_marker_with_token_count_is_accepted_and_saved(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        token_count = {"type": "event_msg", "payload": {"type": "token_count"}}
+        transcript = self._transcript(
+            context, self._assistant("<summary>\nkeep me\n</summary>"), token_count, marker
+        )
+        result, output, errors = self._run(
+            self._event("PreToolUse", transcript, tool_name="new_context")
+        )
+        self.assertEqual((result, output, errors), (0, "", ""))
+        active = self._state()["active_rollover"]
+        self.assertEqual(active["phase"], "pending")
+        pending = continuity._read_checkpoint(self._session_dir() / "pending.md")[0]
+        self.assertIn("keep me", pending)
+
+    def test_summary_before_marker_skips_agent_messages_and_other_markers(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        agent = self._record("response_item", {"type": "agent_message", "content": "hi"}, "turn-1")
+        metadata = {"type": "inter_agent_communication_metadata", "payload": {}}
+        summary = "<SUMMARY>\nkeep me\n</SUMMARY>"
+        self.assertEqual(
+            self._candidate(
+                context, self._assistant(summary), marker, metadata, agent, metadata, agent, marker
+            ),
+            summary,
+        )
+
+    def test_text_after_latest_marker_wins_over_summary_before_marker(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        self.assertEqual(
+            self._candidate(
+                context,
+                self._assistant("<summary>old</summary>"),
+                marker,
+                self._assistant("rewritten"),
+            ),
+            "rewritten",
+        )
+
+    def test_summary_without_turn_context_boundary_in_tail_is_accepted(self) -> None:
+        _, marker, _ = self._summary_records("x", direct_metadata=True)
+        self.assertEqual(
+            self._candidate(self._assistant("<summary>s</summary>"), marker), "<summary>s</summary>"
+        )
+
+    def test_summary_before_marker_is_rejected_after_tool_activity(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        call, output = self._tool_pair()
+        summary = self._assistant("<summary>s</summary>")
+        self.assertIsNone(self._candidate(context, summary, call, output, marker))
+        self.assertIsNone(self._candidate(context, summary, call, marker))
+
+    def test_summary_before_marker_is_rejected_after_reasoning_or_custom_tool(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        summary = self._assistant("<summary>s</summary>")
+        for payload in (
+            {"type": "reasoning", "summary": []},
+            {"type": "custom_tool_call", "name": "apply_patch"},
+            {"type": "custom_tool_call_output", "output": "ok"},
+        ):
+            record = self._record("response_item", payload, "turn-1")
+            self.assertIsNone(self._candidate(context, summary, record, marker), payload["type"])
+
+    def test_summary_before_marker_is_rejected_after_another_assistant_message(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        self.assertIsNone(
+            self._candidate(
+                context,
+                self._assistant("<summary>s</summary>"),
+                self._assistant("plain progress note"),
+                marker,
+            )
+        )
+
+    def test_assistant_message_without_summary_before_marker_is_rejected(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        self.assertIsNone(self._candidate(context, self._assistant("plain text"), marker))
+
+    def test_summary_from_previous_turn_before_marker_is_rejected(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        previous = self._assistant("<summary>old turn</summary>", turn_id="turn-0")
+        self.assertIsNone(self._candidate(previous, context, marker))
+        self.assertIsNone(self._candidate(previous, marker))
+
+    def test_summary_before_marker_is_rejected_after_compacted_or_user_record(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        summary = self._assistant("<summary>s</summary>")
+        compacted = {"type": "compacted", "payload": {"message": "x"}}
+        user = self._record(
+            "response_item",
+            {"type": "message", "role": "user", "content": [{"text": "hello"}]},
+            "turn-1",
+        )
+        self.assertIsNone(self._candidate(context, summary, compacted, marker))
+        self.assertIsNone(self._candidate(context, summary, user, marker))
+
+    def test_pre_tool_use_denies_when_summary_is_followed_by_tool_activity(self) -> None:
+        context, marker, _ = self._summary_records("x", direct_metadata=True)
+        call, output = self._tool_pair()
+        transcript = self._transcript(
+            context, self._assistant("<summary>s</summary>"), call, output, marker
+        )
+        result, output_text, _errors = self._run(
+            self._event("PreToolUse", transcript, tool_name="new_context")
+        )
+        self.assertEqual(result, 0)
+        decision = json.loads(output_text)["hookSpecificOutput"]
+        self.assertEqual(decision["permissionDecision"], "deny")
+
     def test_clean_first_rollover_establishes_four_hash_chain(self) -> None:
         self._rollover("first checkpoint")
         state = self._state()

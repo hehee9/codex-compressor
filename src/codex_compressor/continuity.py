@@ -361,6 +361,21 @@ def _is_marker(record: dict[str, Any]) -> bool:
     )
 
 
+def _is_lookback_skippable(record: dict[str, Any]) -> bool:
+    """요약과 marker 사이에 있어도 되는 비모델 bookkeeping 레코드인지 확인한다."""
+    record_type = record.get("type")
+    if record_type in {"turn_context", "compacted"}:
+        return False
+    if record_type != "response_item":
+        return True
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    if _is_marker(record) or payload.get("type") == "agent_message":
+        return True
+    return payload.get("type") == "message" and payload.get("role") == "developer"
+
+
 def _scan_relevant_records(event: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     """최신 marker 또는 현재 turn 경계까지 역방향으로 JSONL을 해석한다."""
     raw_lines, incomplete = _raw_transcript_lines(event.get("transcript_path"))
@@ -370,20 +385,30 @@ def _scan_relevant_records(event: dict[str, Any]) -> tuple[list[dict[str, Any]],
     pending_marker_index: int | None = None
     marker_found = False
     target_boundary_found = False
+    lookback = False
     supported_records = 0
 
     for raw_line in raw_lines:
         try:
             record = json.loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if lookback:
+                break
             if malformed_newer is None:
                 malformed_newer = f"transcript contains malformed JSON in the relevant tail: {exc}"
             continue
         if not isinstance(record, dict):
+            if lookback:
+                break
             if malformed_newer is None:
                 malformed_newer = "transcript relevant tail line must contain a JSON object"
             continue
         parsed_reverse.append(record)
+        if lookback:
+            # marker 직전의 첫 모델 레코드까지만 읽고 멈춘다.
+            if not _is_lookback_skippable(record):
+                break
+            continue
         record_type = record.get("type")
         if record_type in {"turn_context", "response_item"}:
             supported_records += 1
@@ -409,7 +434,8 @@ def _scan_relevant_records(event: dict[str, Any]) -> tuple[list[dict[str, Any]],
             ):
                 if direct_turn_id == target_turn_id:
                     marker_found = True
-                    break
+                    lookback = True
+                    continue
                 pending_marker_index = len(parsed_reverse) - 1
             elif direct_turn_id is None and not target_turn_id:
                 pending_marker_index = len(parsed_reverse) - 1
@@ -496,7 +522,9 @@ def _find_summary_candidate_once(event: dict[str, Any]) -> str | None:
         final_answers = [text for text, phase in candidates if phase == "final_answer"]
         if final_answers:
             return final_answers[-1]
-        return candidates[-1][0] if candidates else None
+        if candidates:
+            return candidates[-1][0]
+        return _summary_before_marker(records, marker_index, target_turn_id)
 
     tagged = [
         text
@@ -504,6 +532,26 @@ def _find_summary_candidate_once(event: dict[str, Any]) -> str | None:
         if "<summary" in text.lower() or "## current objective" in text.lower()
     ]
     return tagged[-1] if tagged else None
+
+
+def _summary_before_marker(
+    records: list[dict[str, Any]], marker_index: int, target_turn_id: str
+) -> str | None:
+    """marker 직전의 첫 모델 레코드가 같은 turn의 요약 메시지이면 그 텍스트를 반환한다."""
+    for record in reversed(records[:marker_index]):
+        if _is_lookback_skippable(record):
+            continue
+        payload = record.get("payload")
+        if record.get("type") != "response_item" or not isinstance(payload, dict):
+            return None
+        if payload.get("type") != "message" or payload.get("role") != "assistant":
+            return None
+        direct_turn_id = _record_turn_id(record)
+        if target_turn_id and direct_turn_id and direct_turn_id != target_turn_id:
+            return None
+        text = _message_text(payload)
+        return text if "<summary" in text.lower() else None
+    return None
 
 
 def _find_summary_candidate(event: dict[str, Any], wait_seconds: float = 0.0) -> str | None:
