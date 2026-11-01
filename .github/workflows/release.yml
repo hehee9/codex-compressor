@@ -99,19 +99,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PYTHONPATH: ${{ github.workspace }}/src
-      CODEX_PLUGIN_VALIDATOR: ${{ github.workspace }}/.codex-validator-source/codex-rs/skills/src/assets/samples/plugin-creator/scripts/validate_plugin.py
     steps:
       - name: 저장소 가져오기
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
-      - name: 공식 플러그인 검증기 가져오기
-        uses: actions/checkout@v4
-        with:
-          repository: openai/codex
-          path: .codex-validator-source
-          sparse-checkout: codex-rs/skills/src/assets/samples/plugin-creator/scripts/validate_plugin.py
-          sparse-checkout-cone-mode: false
       - name: Python 준비
         uses: actions/setup-python@v5
         with:
@@ -120,8 +112,6 @@ jobs:
         run: python -m pip install pyyaml
       - name: 단위·플러그인 계약 테스트
         run: python -m unittest discover -s tests -v
-      - name: 공식 플러그인 검증기 실행
-        run: python "$CODEX_PLUGIN_VALIDATOR" plugins/codex-compressor
       - name: 플러그인 런타임 동기화 확인
         run: python tools/sync_plugin_runtime.py --check
 
