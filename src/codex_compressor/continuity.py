@@ -25,11 +25,20 @@ COMPACT_TRIGGERS = frozenset({"auto", "manual"})
 OBSERVATION_VERSION = 2
 TRANSCRIPT_CHUNK_BYTES = 64 * 1024
 MAX_TRANSCRIPT_BYTES = 8 * 1024 * 1024
+MAX_TRANSCRIPT_SCAN_BYTES = 256 * 1024 * 1024
 TRANSCRIPT_POLL_SECONDS = 0.05
+_INLINE_IMAGE_DATA_URI_RE = re.compile(
+    rb"(data:image(?:/|\\/)[A-Za-z0-9!#$&^_.+-]+;base64,)(?:[A-Za-z0-9+/=]+|\\/)*",
+    re.IGNORECASE,
+)
 
 
 class _TranscriptError(ValueError):
     """체크포인트 탐색에 사용할 transcript를 읽거나 해석하지 못한 경우."""
+
+
+class _MissingTurnBoundary(_TranscriptError):
+    """현재 turn의 marker와 경계가 모두 없는 경우."""
 
 
 class _IncompleteTranscript(Exception):
@@ -298,8 +307,13 @@ def _record_turn_id(record: dict[str, Any]) -> str | None:
     return None
 
 
+def _strip_inline_image_data(raw_line: bytes) -> bytes:
+    """JSON 문자열에 들어 있는 inline 이미지 base64 데이터만 제거한다."""
+    return _INLINE_IMAGE_DATA_URI_RE.sub(rb"\1", raw_line)
+
+
 def _raw_transcript_lines(path_value: Any) -> tuple[list[bytes], bool]:
-    """최근 8MiB에서 LF로 끝난 물리 레코드만 역순으로 읽는다."""
+    """이미지를 덜어낸 최근 8MiB 안에서 LF로 끝난 물리 레코드를 역순으로 읽는다."""
     if not isinstance(path_value, str) or not path_value.strip():
         raise _TranscriptError("transcript_path is required for checkpoint discovery")
     path = Path(path_value)
@@ -307,40 +321,85 @@ def _raw_transcript_lines(path_value: Any) -> tuple[list[bytes], bool]:
         size = path.stat().st_size
         if size == 0:
             raise _TranscriptError("transcript is empty")
-        start = max(0, size - MAX_TRANSCRIPT_BYTES)
-        chunks: list[bytes] = []
+        start = max(0, size - MAX_TRANSCRIPT_SCAN_BYTES)
         position = size
+        physical_bytes = 0
+        stripped_bytes = 0
+        records: list[bytes] = []
+        record_parts: list[bytes] = []
+        incomplete = False
+        dropping_incomplete = False
+        first_chunk = True
+        budget_exhausted = False
         with path.open("rb") as stream:
             while position > start:
-                length = min(TRANSCRIPT_CHUNK_BYTES, position - start)
+                length = min(
+                    TRANSCRIPT_CHUNK_BYTES,
+                    position - start,
+                    MAX_TRANSCRIPT_SCAN_BYTES - physical_bytes,
+                )
                 position -= length
                 stream.seek(position)
                 chunk = stream.read(length)
                 if len(chunk) != length:
                     raise _TranscriptError("transcript changed while it was being read")
-                chunks.append(chunk)
-        data = b"".join(reversed(chunks))
+                physical_bytes += len(chunk)
+
+                if first_chunk:
+                    first_chunk = False
+                    if chunk.endswith(b"\n"):
+                        cursor = len(chunk) - 1
+                    else:
+                        incomplete = True
+                        cursor = chunk.rfind(b"\n")
+                        if cursor < 0:
+                            dropping_incomplete = True
+                            continue
+                elif dropping_incomplete:
+                    cursor = chunk.rfind(b"\n")
+                    if cursor < 0:
+                        continue
+                    dropping_incomplete = False
+                else:
+                    cursor = len(chunk)
+
+                while cursor >= 0:
+                    left_lf = chunk.rfind(b"\n", 0, cursor)
+                    if left_lf < 0:
+                        if cursor:
+                            record_parts.append(chunk[:cursor])
+                        break
+
+                    parts = [chunk[left_lf + 1 : cursor]]
+                    parts.extend(reversed(record_parts))
+                    raw_line = b"".join(parts)
+                    record_parts.clear()
+                    stripped_line = _strip_inline_image_data(raw_line)
+                    record_cost = len(stripped_line) + 1
+                    if stripped_bytes + record_cost > MAX_TRANSCRIPT_BYTES:
+                        budget_exhausted = True
+                        break
+                    records.append(stripped_line)
+                    stripped_bytes += record_cost
+                    cursor = left_lf
+                    if stripped_bytes >= MAX_TRANSCRIPT_BYTES:
+                        budget_exhausted = True
+                        break
+                if budget_exhausted:
+                    break
+
+            if not budget_exhausted and position == start == 0 and record_parts:
+                raw_line = b"".join(reversed(record_parts))
+                stripped_line = _strip_inline_image_data(raw_line)
+                record_cost = len(stripped_line) + 1
+                if stripped_bytes + record_cost <= MAX_TRANSCRIPT_BYTES:
+                    records.append(stripped_line)
     except _TranscriptError:
         raise
     except (OSError, UnicodeError) as exc:
         raise _TranscriptError(f"unable to read transcript: {exc}") from exc
 
-    # Tail 시작점이 물리 레코드 중간이면 해당 부분은 stale prefix로 버린다.
-    if start:
-        first_lf = data.find(b"\n")
-        if first_lf < 0:
-            return [], not data == b""
-        data = data[first_lf + 1 :]
-    incomplete = not data.endswith(b"\n")
-    if incomplete:
-        if b"\n" not in data:
-            return [], True
-        data, _trailing = data.rsplit(b"\n", 1)
-    else:
-        data = data[:-1]
-    if not data:
-        return [], incomplete
-    return list(reversed(data.split(b"\n"))), incomplete
+    return records, incomplete
 
 
 def _is_marker(record: dict[str, Any]) -> bool:
@@ -376,6 +435,20 @@ def _is_lookback_skippable(record: dict[str, Any]) -> bool:
     return payload.get("type") == "message" and payload.get("role") == "developer"
 
 
+def _last_summary_block(text: str) -> str | None:
+    """줄 시작(앞 공백 허용)의 태그로 감싼 마지막 비어 있지 않은 summary 블록을 반환한다."""
+    blocks = re.finditer(
+        r"^[ \t]*<summary>((?:(?!^[ \t]*<summary>).)*?)^[ \t]*</summary>",
+        text,
+        re.IGNORECASE | re.DOTALL | re.MULTILINE,
+    )
+    result = None
+    for block in blocks:
+        if block.group(1).strip():
+            result = block.group(0)
+    return result
+
+
 def _scan_relevant_records(event: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     """최신 marker 또는 현재 turn 경계까지 역방향으로 JSONL을 해석한다."""
     raw_lines, incomplete = _raw_transcript_lines(event.get("transcript_path"))
@@ -405,10 +478,20 @@ def _scan_relevant_records(event: dict[str, Any]) -> tuple[list[dict[str, Any]],
             continue
         parsed_reverse.append(record)
         if lookback:
-            # marker 직전의 첫 모델 레코드까지만 읽고 멈춘다.
-            if not _is_lookback_skippable(record):
-                break
-            continue
+            if _is_lookback_skippable(record):
+                continue
+            payload = record.get("payload")
+            direct_turn_id = _record_turn_id(record)
+            if (
+                record.get("type") == "response_item"
+                and isinstance(payload, dict)
+                and payload.get("type") == "message"
+                and payload.get("role") == "assistant"
+                and (not target_turn_id or not direct_turn_id or direct_turn_id == target_turn_id)
+                and _last_summary_block(_message_text(payload)) is None
+            ):
+                continue
+            break
         record_type = record.get("type")
         if record_type in {"turn_context", "response_item"}:
             supported_records += 1
@@ -460,7 +543,7 @@ def _scan_relevant_records(event: dict[str, Any]) -> tuple[list[dict[str, Any]],
         return list(reversed(parsed_reverse)), True
 
     if target_turn_id and not marker_found and not target_boundary_found:
-        raise _TranscriptError(
+        raise _MissingTurnBoundary(
             "transcript has no direct same-turn marker or matching turn boundary"
         )
 
@@ -489,7 +572,7 @@ def _find_summary_candidate_once(event: dict[str, Any]) -> str | None:
     target_turn_id = _turn_id(event)
     active_turn_id = ""
     marker_index: int | None = None
-    assistant_messages: list[tuple[int, str, str | None]] = []
+    assistant_messages: list[tuple[int, str]] = []
 
     for index, record in enumerate(records):
         if record.get("type") == "turn_context":
@@ -506,38 +589,23 @@ def _find_summary_candidate_once(event: dict[str, Any]) -> str | None:
             continue
         if payload.get("role") != "assistant":
             continue
-        text = _message_text(payload)
-        if text:
-            phase = payload.get("phase")
-            assistant_messages.append(
-                (index, text, phase if isinstance(phase, str) else None)
-            )
+        summary = _last_summary_block(_message_text(payload))
+        if summary:
+            assistant_messages.append((index, summary))
 
     if marker_index is not None:
-        candidates = [
-            (text, phase)
-            for index, text, phase in assistant_messages
-            if index > marker_index
-        ]
-        final_answers = [text for text, phase in candidates if phase == "final_answer"]
-        if final_answers:
-            return final_answers[-1]
+        candidates = [text for index, text in assistant_messages if index > marker_index]
         if candidates:
-            return candidates[-1][0]
+            return candidates[-1]
         return _summary_before_marker(records, marker_index, target_turn_id)
 
-    tagged = [
-        text
-        for _, text, _ in assistant_messages
-        if "<summary" in text.lower() or "## current objective" in text.lower()
-    ]
-    return tagged[-1] if tagged else None
+    return assistant_messages[-1][1] if assistant_messages else None
 
 
 def _summary_before_marker(
     records: list[dict[str, Any]], marker_index: int, target_turn_id: str
 ) -> str | None:
-    """marker 직전의 첫 모델 레코드가 같은 turn의 요약 메시지이면 그 텍스트를 반환한다."""
+    """marker 이전의 같은 turn에서 경계까지 탐색해 마지막 요약을 반환한다."""
     for record in reversed(records[:marker_index]):
         if _is_lookback_skippable(record):
             continue
@@ -549,8 +617,9 @@ def _summary_before_marker(
         direct_turn_id = _record_turn_id(record)
         if target_turn_id and direct_turn_id and direct_turn_id != target_turn_id:
             return None
-        text = _message_text(payload)
-        return text if "<summary" in text.lower() else None
+        summary = _last_summary_block(_message_text(payload))
+        if summary:
+            return summary
     return None
 
 
@@ -576,6 +645,35 @@ def _checkpoint_sha256(text: str) -> str:
     """정규 체크포인트 텍스트를 대문자 SHA-256으로 해시한다."""
     canonical = _canonical_checkpoint_text(text)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest().upper()
+
+
+def _recovery_candidate(event: dict[str, Any]) -> str:
+    """명시적으로 지정한 이전 turn의 체크포인트를 검증한다."""
+    session_dir = _session_dir(event)
+    reference = _read_json(session_dir / "recovery.json", None)
+    if not isinstance(reference, dict):
+        raise _MissingTurnBoundary(
+            "transcript has no direct same-turn marker or matching turn boundary"
+        )
+    source_turn = reference.get("source_turn_id")
+    digest = reference.get("checkpoint_sha256")
+    if (
+        not isinstance(source_turn, str)
+        or not source_turn.strip()
+        or source_turn != source_turn.strip()
+        or source_turn == _turn_id(event)
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9A-F]{64}", digest) is None
+    ):
+        raise _TranscriptError("invalid recovery reference")
+    source_event = {**event, "turn_id": source_turn}
+    summary = _find_summary_candidate(source_event, wait_seconds=1.5)
+    problem = _summary_problem(summary)
+    if problem:
+        raise _TranscriptError(problem)
+    if _checkpoint_sha256(summary or "") != digest:
+        raise _TranscriptError("recovery checkpoint hash mismatch")
+    return summary or ""
 
 
 def _read_checkpoint(path: Path) -> tuple[str, str]:
@@ -616,8 +714,9 @@ def _summary_problem(summary: str | None) -> str | None:
             f"[{RETRY_MARKER}] No checkpoint summary was found after the rollover "
             "request. Write one visible English assistant message that summarizes the "
             "current objective, plan status, completed and in-progress work, failed "
-            "attempts, review status, current work, and exact next actions. Then call "
-            "`new_context` again. The recommended format is optional."
+            "attempts, review status, current work, and exact next actions in a "
+            "nonempty, closed <summary>...</summary> block. Then call "
+            "`new_context` again."
         )
     canonical = _canonical_checkpoint_text(summary)
     context_bytes = len(_build_additional_context(canonical).encode("utf-8"))
@@ -784,7 +883,12 @@ def _handle_pre_compact(event: dict[str, Any]) -> int:
         return 0
     try:
         _invalidate_active_rollover(event)
-        summary = _find_summary_candidate(event, wait_seconds=1.5)
+        try:
+            summary = _find_summary_candidate(event, wait_seconds=1.5)
+        except _MissingTurnBoundary:
+            if event.get("trigger") != "auto":
+                raise
+            summary = _recovery_candidate(event)
         problem = _summary_problem(summary)
         if problem:
             _compact_failure(problem)
@@ -840,6 +944,7 @@ def _handle_post_compact(event: dict[str, Any]) -> int:
         state["active_rollover"] = active
         state["window_count"] = state.get("window_count", 0) + 1
         _atomic_write_json(session_dir / "state.json", state)
+        (session_dir / "recovery.json").unlink(missing_ok=True)
     except (OSError, ValueError, _TranscriptError) as exc:
         _report_error(str(exc))
     return 0
